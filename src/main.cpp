@@ -1,6 +1,8 @@
 #include<Arduino.h>
 
 
+
+
 //Connections
 
 int SENSOR_N=8;
@@ -14,23 +16,35 @@ int LED_L=16,LED_R=17;
 //Constants
 float SENSOR_WEIGHTS[]={10.0f,20.0f,30.0f,40.0f,50.0f,60.0f,70.0f,80.0f};
 float SENSOR_CENTER=45.0f;
-int IR_THRESHOLD=4000;
+int IR_THRESHOLDS[]={3700,3700,3700,3700,3700,2300,3700,3700};
 
 int BASE_SPEED=120;
 int MAX_SPEED=150;
-float Kp=4.0f;
+float Kp=10.0f;
 float Kd=25.0f;
+
+float L_TRIM=1.0f,R_TRIM=1.0f;
+
+float ACTIVE_BRAKE_FACTOR=0.55f;
+
+int TURN_SPEED=100;
+int PRETURN_WAIT_TIME=120;
+
+int ACTIVE_BRAKE_TIME=55;
+
+int TIME_PER_CM=20*100; //ms/cm, speedFactor
+
+//INITIALIZERS
+int MOTOR_GUARD=1;
 
 int LEFT=1;
 int RIGHT=-1;
 int STRAIGHT=0;
 
-int TURN_SPEED=100;
-int PRETURN_WAIT_TIME=120;
+int PWM_CHL=0,PWM_CHR=1;
+int DRIVE_PWM_FREQ=1000;
+int DRIVE_PWM_RES=8;
 
-int TIME_PER_CM=3; //seconds/cm
-
-int MOTOR_GUARD=1;
 
 //Auto Callibration Variables
 int *REF_IR_READ =new int[SENSOR_N];
@@ -54,7 +68,7 @@ int lmSpeed;
 int rmSpeed;
 int direction;
 
-
+int dist=100;
 void readIR(){
      sensorReadb=0;
      activeSensorCount=0;
@@ -63,7 +77,8 @@ void readIR(){
      delayMicroseconds(15);
      for(int i=0;i<SENSOR_N;i++){
           int rawRead=analogRead(IR_ARRAY[i]);
-          if(rawRead>IR_THRESHOLD){
+          Serial.printf("%04u ",rawRead);
+          if(rawRead>IR_THRESHOLDS[i]){
                sensorRead[i]=1;
                activeSensorCount++;
           }
@@ -72,7 +87,7 @@ void readIR(){
           }
           weightedReadSum+=sensorRead[i]*SENSOR_WEIGHTS[i];
           sensorReadb=(sensorReadb<<1)|sensorRead[i];
-          Serial.printf("%d",sensorRead[i]);
+        //   Serial.printf("%d",sensorRead[i]);
      }
      if(activeSensorCount>0){
      weightedReadAvg=weightedReadSum/activeSensorCount;
@@ -90,52 +105,78 @@ void driveMotor(int L_PWM, int R_PWM){
           digitalWrite(LM_FWD,0);
           digitalWrite(LM_RVS,1);
      }
-     else{
+     else if (L_PWM>0){
           digitalWrite(LM_FWD,1);
           digitalWrite(LM_RVS,0);
      }
+    else{
+              
+          digitalWrite(LM_FWD,0);
+          digitalWrite(LM_RVS,0);
+     }
+     
      if(R_PWM<0){
           digitalWrite(RM_FWD,0);
           digitalWrite(RM_RVS,1);
      }
-     else{
+     else if (R_PWM>0){
           digitalWrite(RM_FWD,1);
           digitalWrite(RM_RVS,0);
+        }
+    else{
+         digitalWrite(RM_FWD,0);
+         digitalWrite(RM_RVS,0);
      }
 
-     L_PWM=constrain(L_PWM,-MAX_SPEED,MAX_SPEED);
-     R_PWM=constrain(R_PWM,-MAX_SPEED,MAX_SPEED);
+     L_PWM=constrain(abs(L_PWM),0,MAX_SPEED);
+     R_PWM=constrain(abs(R_PWM),0,MAX_SPEED);
 
      if(MOTOR_GUARD){
-     analogWrite(LM_PWM,abs(L_PWM));
-     analogWrite(RM_PWM,abs(R_PWM));
+     ledcWrite(PWM_CHL,L_PWM);
+     ledcWrite(PWM_CHR,R_PWM);
      }
 }
 
-void moveCM(int distance){
-     unsigned long moveTime=distance*TIME_PER_CM;
+void moveCM(int distance,int speed=BASE_SPEED){
+    if(speed==0){
+        driveMotor(0,0);
+        return;
+    }
+     unsigned long moveTime=abs(distance)*(TIME_PER_CM/speed);
      unsigned long startTime=millis();
-     while(millis()-startTime < moveTime){
-          if(distance<0)
-          driveMotor(-BASE_SPEED,-BASE_SPEED);
-          else
-          driveMotor(BASE_SPEED,BASE_SPEED);
+     Serial.printf("moveTime: %lu ms\n", moveTime); 
+     while(millis()-startTime <= moveTime){
+          if(distance<0){
+              driveMotor(-speed,-speed);
+          }
+          else{
+              driveMotor(speed,speed);
+          }
+
      }
+     if(dist<0){
+        driveMotor(speed*ACTIVE_BRAKE_FACTOR,speed*ACTIVE_BRAKE_FACTOR);
+     }
+     else{
+        driveMotor(-speed*ACTIVE_BRAKE_FACTOR,-speed*ACTIVE_BRAKE_FACTOR);
+     }
+     delay(ACTIVE_BRAKE_TIME*(speed/100.f));
+     driveMotor(0,0);
 }
-void turnLeft(){
+void turnLeft(int speed=TURN_SPEED){
      lightLed(1,0);
      while(sensorRead[4]!=1){
-          driveMotor(-TURN_SPEED,TURN_SPEED);
+          driveMotor(-speed,speed);
           readIR();
           
      }
      direction=STRAIGHT;
      lightLed(0,0);
 }
-void turnRight(){
+void turnRight(int speed=TURN_SPEED){
      lightLed(0,1);
      while(sensorRead[3]!=1){
-          driveMotor(TURN_SPEED,-TURN_SPEED);
+          driveMotor(speed,-speed);
           readIR();
      }
      direction=STRAIGHT;
@@ -232,17 +273,31 @@ void setup(){
      pinMode(LED_R,OUTPUT);
 
      analogReadResolution(12);
-     analogWriteResolution(8);
+    //  analogWriteResolution(8);
+    ledcSetup(PWM_CHL,DRIVE_PWM_FREQ,DRIVE_PWM_RES);
+    ledcSetup(PWM_CHR,DRIVE_PWM_FREQ,DRIVE_PWM_RES);
+    ledcAttachPin(LM_PWM,PWM_CHL);
+    ledcAttachPin(RM_PWM,PWM_CHR);
 
      // callibrateSensor();
 }
 void loop(){
-     readIR();
-     PIDControl();
-     pathControl();
-     lmSpeed=BASE_SPEED+pidCorrection;
-     rmSpeed=BASE_SPEED-pidCorrection;
-     driveMotor(lmSpeed,rmSpeed);
-     Serial.printf(" ws: %f, lp: %f ,e: %f de: %f, Q: %f l: %d r: %d, %u , %d \n",weightedReadSum,weightedReadAvg,eSignal,dESignal,pidCorrection,lmSpeed,rmSpeed,sensorReadb,direction);
-     prevESignal=eSignal;
+    //  readIR();
+    //  PIDControl();
+    //  pathControl();
+    //  lmSpeed=BASE_SPEED+pidCorrection;
+    //  rmSpeed=BASE_SPEED-pidCorrection;
+    //  driveMotor(lmSpeed,rmSpeed);
+    //  Serial.printf(" %08b | %d e: %f, l: %d r: %d\n", (uint8_t)sensorReadb, direction, eSignal, lmSpeed, rmSpeed);
+    //  prevESignal=eSignal;
+    
+    lightLed(1,1);
+    delay(300);
+    lightLed(0,0);
+    delay(100);
+    moveCM(dist,150);
+
+    dist=-dist;
+
+    
 }
