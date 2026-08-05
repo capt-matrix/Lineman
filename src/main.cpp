@@ -69,70 +69,69 @@ int rmSpeed;
 int direction;
 
 void readIR(){
-     sensorReadb=0;
-     activeSensorCount=0;
-     weightedReadSum=0.0f;
-     digitalWrite(IR_ENABLE,HIGH);
-     delayMicroseconds(15);
-     for(int i=0;i<SENSOR_N;i++){
-          int rawRead=analogRead(IR_ARRAY[i]);
-          Serial.printf("%04u ",rawRead);
-          if(rawRead>IR_THRESHOLDS[i]){
-               sensorRead[i]=1;
-               activeSensorCount++;
-          }
-          else{
-               sensorRead[i]=0;
-          }
-          weightedReadSum+=sensorRead[i]*SENSOR_WEIGHTS[i];
-          sensorReadb=(sensorReadb<<1)|sensorRead[i];
-     }
-     if(activeSensorCount>0){
-     weightedReadAvg=weightedReadSum/activeSensorCount;
-     }
-     eSignal=SENSOR_CENTER-weightedReadAvg;
-     digitalWrite(IR_ENABLE,LOW);
-     delayMicroseconds(15);
+    sensorReadb=0;
+    activeSensorCount=0;
+    weightedReadSum=0.0f;
+    digitalWrite(IR_ENABLE,HIGH);
+    delayMicroseconds(15);
+    for(int i=0;i<SENSOR_N;i++){
+        int rawRead=analogRead(IR_ARRAY[i]);
+        Serial.printf("%04u ",rawRead);
+        if(rawRead>IR_THRESHOLDS[i]){
+            sensorRead[i]=1;
+            activeSensorCount++;
+        }
+        else{
+            sensorRead[i]=0;
+        }
+        weightedReadSum+=sensorRead[i]*SENSOR_WEIGHTS[i];
+        sensorReadb=(sensorReadb<<1)|sensorRead[i];
+    }
+    if(activeSensorCount>0){
+    weightedReadAvg=weightedReadSum/activeSensorCount;
+    }
+    eSignal=SENSOR_CENTER-weightedReadAvg;
+    digitalWrite(IR_ENABLE,LOW);
+    delayMicroseconds(15);
 }
 void lightLed(int L_LED, int R_LED){
-     digitalWrite(LED_L,L_LED);
-     digitalWrite(LED_R,R_LED);
+    digitalWrite(LED_L,L_LED);
+    digitalWrite(LED_R,R_LED);
 }
 void driveMotor(int L_PWM, int R_PWM){
-     if(L_PWM<0){
-          digitalWrite(LM_FWD,0);
-          digitalWrite(LM_RVS,1);
-     }
-     else if (L_PWM>0){
-          digitalWrite(LM_FWD,1);
-          digitalWrite(LM_RVS,0);
-     }
-    else{
-              
-          digitalWrite(LM_FWD,0);
-          digitalWrite(LM_RVS,0);
+    if(L_PWM<0){
+        digitalWrite(LM_FWD,0);
+        digitalWrite(LM_RVS,1);
+    }
+    else if (L_PWM>0){
+        digitalWrite(LM_FWD,1);
+        digitalWrite(LM_RVS,0);
+    }
+    else{ 
+        digitalWrite(LM_FWD,0);
+        digitalWrite(LM_RVS,0);
      }
      
-     if(R_PWM<0){
-          digitalWrite(RM_FWD,0);
-          digitalWrite(RM_RVS,1);
-     }
-     else if (R_PWM>0){
-          digitalWrite(RM_FWD,1);
-          digitalWrite(RM_RVS,0);
-        }
+    if(R_PWM<0){
+        digitalWrite(RM_FWD,0);
+        digitalWrite(RM_RVS,1);
+    }
+    else if (R_PWM>0){
+        digitalWrite(RM_FWD,1);
+        digitalWrite(RM_RVS,0);
+    }
     else{
-         digitalWrite(RM_FWD,0);
-         digitalWrite(RM_RVS,0);
+        digitalWrite(RM_FWD,0);
+        digitalWrite(RM_RVS,0);
      }
 
-     L_PWM=constrain(abs(L_PWM),0,MAX_SPEED);
-     R_PWM=constrain(abs(R_PWM),0,MAX_SPEED);
+    L_PWM=constrain(abs(L_PWM),0,MAX_SPEED);
+    R_PWM=constrain(abs(R_PWM),0,MAX_SPEED);
 
-     if(MOTOR_GUARD){
-     ledcWrite(PWM_CHL,L_PWM);
-     ledcWrite(PWM_CHR,R_PWM);
-     }
+    if(MOTOR_GUARD){
+    ledcWrite(PWM_CHL,L_PWM);
+    ledcWrite(PWM_CHR,R_PWM);
+    }
 }
 
 void moveCM(int distance,int speed=BASE_SPEED){
