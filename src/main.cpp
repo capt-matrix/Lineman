@@ -16,7 +16,7 @@ int LED_L=16,LED_R=17;
 //Constants
 float SENSOR_WEIGHTS[]={10.0f,20.0f,30.0f,40.0f,50.0f,60.0f,70.0f,80.0f};
 float SENSOR_CENTER=45.0f;
-int IR_THRESHOLDS[]={3700,3700,3700,3700,3700,2300,3700,3700};
+int IR_THRESHOLDS[]={3700,3700,3700,3700,3700,3300,3700,3700};
 
 int BASE_SPEED=120;
 int MAX_SPEED=150;
@@ -68,6 +68,15 @@ int lmSpeed;
 int rmSpeed;
 int direction;
 
+
+void logSrl(){
+    char bin[9];
+    for(int i = 0; i < 8; i++)
+        bin[i] = ((sensorReadb >> (7 - i)) & 1) ? '1' : '0';
+    bin[8] = '\0';
+    Serial.printf(" %s | %d e: %f\n", bin, direction, eSignal);
+}
+
 void readIR(){
     sensorReadb=0;
     activeSensorCount=0;
@@ -93,6 +102,7 @@ void readIR(){
     eSignal=SENSOR_CENTER-weightedReadAvg;
     digitalWrite(IR_ENABLE,LOW);
     delayMicroseconds(15);
+    logSrl();
 }
 void lightLed(int L_LED, int R_LED){
     digitalWrite(LED_L,L_LED);
@@ -134,7 +144,8 @@ void driveMotor(int L_PWM, int R_PWM){
     }
 }
 
-void moveCM(int distance,int speed=BASE_SPEED){
+void moveCM(int distance,int activeBrake=0,int speed=BASE_SPEED){
+    lightLed(1,1);
     if(speed==0){
         driveMotor(0,0);
         return;
@@ -150,6 +161,11 @@ void moveCM(int distance,int speed=BASE_SPEED){
         }
 
     }
+    if(activeBrake!=1){
+        driveMotor(0,0);
+        lightLed(0,0);
+        return;
+    }
     if(distance<0){
     driveMotor(speed*ACTIVE_BRAKE_FACTOR,speed*ACTIVE_BRAKE_FACTOR);
     }
@@ -158,6 +174,7 @@ void moveCM(int distance,int speed=BASE_SPEED){
     }
     delay(ACTIVE_BRAKE_TIME*(speed/100.f));
     driveMotor(0,0);
+    lightLed(0,0);
 }
 void turnLeft(int speed=TURN_SPEED){
     lightLed(1,0);
@@ -207,7 +224,6 @@ void pathControl(){
         }
     }
     else if(sensorReadb==255){
-        lightLed(1,1);
         moveCM(10);
         readIR();
 
@@ -284,7 +300,6 @@ void loop(){
     lmSpeed=BASE_SPEED+pidCorrection;
     rmSpeed=BASE_SPEED-pidCorrection;
     driveMotor(lmSpeed,rmSpeed);
-    Serial.printf(" %08b | %d e: %f, l: %d r: %d\n", (uint8_t)sensorReadb, direction, eSignal, lmSpeed, rmSpeed);
-    prevESignal=eSignal;
-    
+    // Serial.printf(" %08b | %d e: %f, l: %d r: %d\n", (uint8_t)sensorReadb, direction, eSignal, lmSpeed, rmSpeed);
+    prevESignal=eSignal;   
 }
