@@ -1,0 +1,376 @@
+#include "Arduino.h"
+#include "classes.h"
+#include "config.h"
+#include "connections.h"
+#include "control.h"
+
+#include <cmath>
+#include <cstdio>
+#include <vector>
+
+MockSerial Serial;
+
+// ---------------- Arena Geometry (Figure 1, mm) ----------------
+// Coordinate system: x: 0..2300 (left->right), y: 0..2300 (bottom->top)
+// Note: In Figure 1 image, top is y_img=0, bottom is y_img=230cm.
+// We convert y_mm = 2300 - y_img_cm * 10 so standard math (0,0)=bottom-left
+// works naturally.
+
+struct Rect {
+  float x1, y1, x2, y2; // mm
+};
+
+struct Checkpoint {
+  float x, y;
+  bool hitDry;
+  bool hitRace;
+};
+
+static std::vector<Rect> trackRects;
+static Rect endBox = {500.0f, 100.0f, 900.0f, 500.0f}; // 400x400 mm white box
+static std::vector<Checkpoint> checkpoints;
+
+static void addStripH(float x1_cm, float x2_cm, float yCenter_cm) {
+  float y1 = (230.0f - (yCenter_cm + 1.5f)) * 10.0f;
+  float y2 = (230.0f - (yCenter_cm - 1.5f)) * 10.0f;
+  trackRects.push_back({x1_cm * 10.0f, y1, x2_cm * 10.0f, y2});
+}
+
+static void addStripV(float xCenter_cm, float yTop_cm, float yBot_cm) {
+  float x1 = (xCenter_cm - 1.5f) * 10.0f;
+  float x2 = (xCenter_cm + 1.5f) * 10.0f;
+  float y1 = (230.0f - yBot_cm) * 10.0f;
+  float y2 = (230.0f - yTop_cm) * 10.0f;
+  trackRects.push_back({x1, y1, x2, y2});
+}
+
+static void buildFigure1Arena() {
+  trackRects.clear();
+  checkpoints.clear();
+
+  // Horizontal strips (Figure 1 top-to-bottom coordinates in cm)
+  addStripH(20, 213, 21.5f);   // Top corridor
+  addStripH(20, 53, 51.5f);    // Top-left inner
+  addStripH(80, 123, 51.5f);   // Top-mid inner
+  addStripH(150, 213, 71.5f);  // Mid-right upper
+  addStripH(20, 123, 91.5f);   // Middle-left horizontal
+  addStripH(180, 213, 99.5f);  // Right inner loop bottom
+  addStripH(20, 53, 121.5f);   // Left jog
+  addStripH(80, 123, 121.5f);  // Mid dead-end branch
+  addStripH(150, 213, 140.0f); // Lower-right mid corridor
+  addStripH(150, 210, 170.0f); // Above START T-bar
+  addStripH(180, 210, 200.0f); // START strip
+  addStripH(20, 52, 211.5f);   // Entry into END box
+
+  // Vertical strips
+  addStripV(21.5f, 20, 53);      // Top-left drop
+  addStripV(51.5f, 20, 123);     // Main left-inner vertical
+  addStripV(81.5f, 20, 53);      // Top-mid left vertical
+  addStripV(121.5f, 20, 93);     // Center vertical
+  addStripV(151.5f, 20, 113);    // Mid-right vertical (dead-end at 113)
+  addStripV(211.5f, 20, 141.5f); // Far-right vertical
+  addStripV(181.5f, 70, 101);    // Right inner loop vertical
+  addStripV(81.5f, 90, 163);     // Mid-left dead-end vertical
+  addStripV(21.5f, 120, 213);    // Far-left vertical down to END turn
+  addStripV(181.5f, 140,
+            230); // Bottom-right main vertical (to bottom dead-end)
+  addStripV(151.5f, 170, 203); // Bottom-right left dead-end
+
+  // END box: x=50..90cm, y_img=180..220cm -> y_mm = 100..500
+  endBox = {500.0f, 100.0f, 900.0f, 500.0f};
+  trackRects.push_back(endBox);
+
+  // 4 Green Checkpoints from Figure 1
+  checkpoints.push_back({1515.0f, (230.0f - 21.5f) * 10.0f, false, false});
+  checkpoints.push_back({515.0f, (230.0f - 91.5f) * 10.0f, false, false});
+  checkpoints.push_back({2115.0f, (230.0f - 99.5f) * 10.0f, false, false});
+  checkpoints.push_back({1815.0f, (230.0f - 140.0f) * 10.0f, false, false});
+}
+
+static bool isWhiteAt(float x, float y) {
+  for (const auto &r : trackRects) {
+    if (x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2)
+      return true;
+  }
+  return false;
+}
+
+static bool isInEndBox(float x, float y) {
+  return (x >= endBox.x1 && x <= endBox.x2 && y >= endBox.y1 && y <= endBox.y2);
+}
+
+// ---------------- Robot Physics & Time State ----------------
+
+static unsigned long long simTimeUs = 0;
+static int gpioOut[48] = {0};
+static int pwmCh[4] = {0};
+static int pinToPwmCh[48];
+static int irEnabled = 0;
+
+struct RobotSim {
+  float xMm;
+  float yMm;
+  float thetaRad; // 0 = +x (East), PI/2 = +y (North), PI = -x (West)
+  float vLeft;    // mm/s
+  float vRight;   // mm/s
+  bool leftEndBox;
+  float totalDistMm;
+  int outOfBoundsSteps;
+} bot;
+
+static bool isDryModeSim = true;
+static std::vector<std::pair<float, float>> dryTrail;
+static std::vector<std::pair<float, float>> raceTrail;
+static unsigned long long lastTrailUs = 0;
+
+static void resetBotAtStart(bool dryMode) {
+  // START strip is at x=180..210cm, y_img=200cm (y=300mm), facing West (PI)
+  bot.xMm = 2050.0f;
+  bot.yMm = 300.0f;
+  bot.thetaRad = (float)M_PI;
+  bot.vLeft = 0.0f;
+  bot.vRight = 0.0f;
+  bot.leftEndBox = false;
+  bot.totalDistMm = 0.0f;
+  bot.outOfBoundsSteps = 0;
+  isDryModeSim = dryMode;
+  lastTrailUs = simTimeUs;
+  if (dryMode)
+    dryTrail.clear();
+  else
+    raceTrail.clear();
+}
+
+static void printAsciiTrack(const std::vector<std::pair<float, float>> &trail,
+                            const char *title) {
+  const int W = 46, H = 23; // 5cm x 10cm per char
+  char grid[H][W + 1];
+  for (int r = 0; r < H; r++) {
+    for (int c = 0; c < W; c++) {
+      float x = (c + 0.5f) * (2300.0f / W);
+      float y = (H - 1 - r + 0.5f) * (2300.0f / H);
+      bool w = isWhiteAt(x, y) || isWhiteAt(x - 15, y) ||
+               isWhiteAt(x + 15, y) || isWhiteAt(x, y - 15) ||
+               isWhiteAt(x, y + 15);
+      if (isInEndBox(x, y))
+        grid[r][c] = '#';
+      else
+        grid[r][c] = w ? '.' : ' ';
+    }
+    grid[r][W] = '\0';
+  }
+  for (const auto &pt : trail) {
+    int c = constrain((int)(pt.first / (2300.0f / W)), 0, W - 1);
+    int r = constrain(H - 1 - (int)(pt.second / (2300.0f / H)), 0, H - 1);
+    grid[r][c] = '*';
+  }
+  // Mark START and END
+  grid[H - 1 - (int)(300.0f / (2300.0f / H))][(int)(2050.0f / (2300.0f / W))] =
+      'S';
+  grid[H - 1 - (int)(300.0f / (2300.0f / H))][(int)(700.0f / (2300.0f / W))] =
+      'E';
+  printf("\n--- %s (. = white track, # = END box, * = bot path, S = Start, E = "
+         "End) ---\n",
+         title);
+  for (int r = 0; r < H; r++)
+    printf("|%s|\n", grid[r]);
+}
+
+static void stepPhysicsUs(unsigned long dtUs) {
+  float dt = dtUs / 1000000.0f;
+
+  // Decode H-bridge directions and PWM
+  int lDir = (gpioOut[LM_FWD] && !gpioOut[LM_RVS])   ? 1
+             : (!gpioOut[LM_FWD] && gpioOut[LM_RVS]) ? -1
+                                                     : 0;
+  int rDir = (gpioOut[RM_FWD] && !gpioOut[RM_RVS])   ? 1
+             : (!gpioOut[RM_FWD] && gpioOut[RM_RVS]) ? -1
+                                                     : 0;
+
+  // At DRY_SPEED=80 -> 250 mm/s (= 0.25 mm/ms, matches MM_PER_MS_DRY)
+  const float pwmScale = 250.0f / 80.0f;
+  float targetL = lDir * pwmCh[PWM_CHL] * pwmScale;
+  float targetR = rDir * pwmCh[PWM_CHR] * pwmScale;
+
+  // First-order motor inertia (tau = 18 ms)
+  float alpha = dt / (0.018f + dt);
+  bot.vLeft += alpha * (targetL - bot.vLeft);
+  bot.vRight += alpha * (targetR - bot.vRight);
+
+  const float wheelBaseMm = 115.0f;
+  float v = 0.5f * (bot.vLeft + bot.vRight);
+  float omega =
+      (bot.vLeft - bot.vRight) / wheelBaseMm; // Left>Right turns CW (-theta)
+
+  // Note: If vLeft > vRight, robot turns RIGHT (CW), so theta decreases!
+  bot.thetaRad -= omega * dt;
+  float dx = v * cosf(bot.thetaRad) * dt;
+  float dy = v * sinf(bot.thetaRad) * dt;
+  bot.xMm += dx;
+  bot.yMm += dy;
+  bot.totalDistMm += fabsf(v) * dt;
+
+  if (simTimeUs - lastTrailUs >= 20000ULL) {
+    lastTrailUs = simTimeUs;
+    if (isDryModeSim)
+      dryTrail.push_back({bot.xMm, bot.yMm});
+    else
+      raceTrail.push_back({bot.xMm, bot.yMm});
+  }
+
+  // Check checkpoints (radius 55mm)
+  for (auto &cp : checkpoints) {
+    float d2 = (bot.xMm - cp.x) * (bot.xMm - cp.x) +
+               (bot.yMm - cp.y) * (bot.yMm - cp.y);
+    if (d2 <= 55.0f * 55.0f) {
+      if (isDryModeSim)
+        cp.hitDry = true;
+      else
+        cp.hitRace = true;
+    }
+  }
+}
+
+// ---------------- Arduino Mock Implementation ----------------
+
+void pinMode(int, int) {}
+void digitalWrite(int pin, int val) {
+  if (pin >= 0 && pin < 48)
+    gpioOut[pin] = val;
+  if (pin == IR_ENABLE)
+    irEnabled = val;
+}
+int digitalRead(int) { return HIGH; }
+void analogReadResolution(int) {}
+void ledcSetup(int, int, int) {}
+void ledcAttachPin(int pin, int ch) {
+  if (pin >= 0 && pin < 48)
+    pinToPwmCh[pin] = ch;
+}
+void ledcWrite(int ch, int val) {
+  if (ch >= 0 && ch < 4)
+    pwmCh[ch] = val;
+}
+
+unsigned long millis() {
+  simTimeUs += 250; // Prevent tight polling infinite loops
+  stepPhysicsUs(250);
+  return (unsigned long)(simTimeUs / 1000ULL);
+}
+
+unsigned long micros() {
+  simTimeUs += 250;
+  stepPhysicsUs(250);
+  return (unsigned long)simTimeUs;
+}
+
+void delay(unsigned long ms) {
+  for (unsigned long i = 0; i < ms; i++) {
+    simTimeUs += 1000ULL;
+    stepPhysicsUs(1000);
+  }
+}
+
+void delayMicroseconds(unsigned int us) {
+  simTimeUs += us;
+  stepPhysicsUs(us);
+}
+
+int analogRead(int pin) {
+  int idx = -1;
+  for (int i = 0; i < SENSOR_N; i++) {
+    if (IR_ARRAY[i] == pin) {
+      idx = i;
+      break;
+    }
+  }
+  if (idx < 0 || !irEnabled)
+    return DEFAULT_IR_MIN;
+
+  // Sensor offsets: index 0..3 = Right (+lateral), index 4..7 = Left (-lateral)
+  // Lateral direction = right unit vector = (sin(theta), -cos(theta))
+  float latMm =
+      (3.5f - idx) * 10.0f; // +35mm (idx 0, right) .. -35mm (idx 7, left)
+  float fwdMm = SENSOR_TO_AXLE_MM;
+
+  float sx = bot.xMm + fwdMm * cosf(bot.thetaRad) + latMm * sinf(bot.thetaRad);
+  float sy = bot.yMm + fwdMm * sinf(bot.thetaRad) - latMm * cosf(bot.thetaRad);
+
+  // Sample 3x3 aperture (~8mm sensor spot) for realistic analog transition
+  int hits = 0;
+  for (int ox = -1; ox <= 1; ox++) {
+    for (int oy = -1; oy <= 1; oy++) {
+      if (isWhiteAt(sx + ox * 3.0f, sy + oy * 3.0f))
+        hits++;
+    }
+  }
+  float frac = hits / 9.0f;
+  int adc = (int)(DEFAULT_IR_MIN + frac * (DEFAULT_IR_MAX - DEFAULT_IR_MIN));
+  return adc;
+}
+
+// ---------------- Simulation Driver ----------------
+
+int main() {
+  buildFigure1Arena();
+
+  motor.begin();
+  ir.begin();
+
+  // 1. Calibration at START strip
+  resetBotAtStart(true);
+  printf("\n[SIM] === 1. AUTO-CALIBRATION ===\n");
+  runCalibration();
+
+  // 2. Dry Run from START
+  resetBotAtStart(true);
+  unsigned long dryStart = (unsigned long)(simTimeUs / 1000ULL);
+  printf("\n[SIM] === 2. DRY RUN ===\n");
+  runDryRun();
+  unsigned long dryEnd = (unsigned long)(simTimeUs / 1000ULL);
+  float drySec = (dryEnd - dryStart) / 1000.0f;
+
+  bool dryInEnd = isInEndBox(bot.xMm, bot.yMm);
+  bool dryLedOn = (gpioOut[LED_END] == HIGH);
+  int cpCount = 0;
+  for (const auto &cp : checkpoints)
+    if (cp.hitDry)
+      cpCount++;
+
+  printf("\n[SIM DRY RESULT] time=%.2fs, dist=%.1fcm, endPos=(%.1f, %.1f)cm, "
+         "inEndBox=%s, LED_END=%s, checkpoints=%d/4, nodes=%d\n",
+         drySec, bot.totalDistMm / 10.0f, bot.xMm / 10.0f, bot.yMm / 10.0f,
+         dryInEnd ? "YES" : "NO", dryLedOn ? "ON" : "OFF", cpCount,
+         maze.nodeCount);
+
+  // 3. Race Run from START
+  resetBotAtStart(false);
+  unsigned long raceStart = (unsigned long)(simTimeUs / 1000ULL);
+  printf("\n[SIM] === 3. RACE RUN ===\n");
+  runRaceRun();
+  unsigned long raceEnd = (unsigned long)(simTimeUs / 1000ULL);
+  float raceSec = (raceEnd - raceStart) / 1000.0f;
+
+  bool raceInEnd = isInEndBox(bot.xMm, bot.yMm);
+  bool raceLedOn = (gpioOut[LED_END] == HIGH);
+  printf("\n[SIM RACE RESULT] time=%.2fs, dist=%.1fcm, endPos=(%.1f, %.1f)cm, "
+         "inEndBox=%s, LED_END=%s\n",
+         raceSec, bot.totalDistMm / 10.0f, bot.xMm / 10.0f, bot.yMm / 10.0f,
+         raceInEnd ? "YES" : "NO", raceLedOn ? "ON" : "OFF");
+
+  // Compute Competition Score
+  float A = 25.0f * cpCount;
+  float B = dryInEnd ? 30.0f : 0.0f;
+  float C = dryInEnd ? max(0.0f, 180.0f - drySec) : 0.0f;
+  float S = raceInEnd ? 30.0f : 0.0f;
+  float T = raceInEnd ? max(0.0f, 150.0f - raceSec) : 0.0f;
+  float L = (dryLedOn || raceLedOn) ? 5.0f : 0.0f;
+  printf("\n[SIM SCORE ESTIMATE] A=%.0f + B=%.0f + C=%.1f + S=%.0f + T=%.1f + "
+         "L=%.0f => TOTAL = %.1f\n",
+         A, B, C, S, T, L, A + B + C + S + T + L);
+
+  printAsciiTrack(dryTrail, "DRY RUN PATH");
+  printAsciiTrack(raceTrail, "RACE RUN PATH");
+
+  return 0;
+}
